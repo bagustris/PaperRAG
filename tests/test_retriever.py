@@ -166,6 +166,24 @@ class TestRetrieverInit:
         Retriever(cpu_config, store=mock_store)
         assert mock_embedder.call_count == 2
 
+    @pytest.mark.parametrize("cuda_available, resolved", [(False, "cpu"), (True, "cuda")])
+    @patch('paperrag.retriever.Embedder')
+    def test_embedder_cache_resolves_auto_device(self, mock_embedder, cuda_available, resolved):
+        """device=None must share a cache entry with the device it resolves to."""
+        mock_embedder.return_value.dimension = 384
+        mock_store = MagicMock()
+        mock_store.dimension = 384
+
+        with patch('paperrag.embedder.torch.cuda.is_available', return_value=cuda_available):
+            for device in (None, resolved):
+                config = PaperRAGConfig(
+                    index_dir="/tmp/index",
+                    embedder=EmbedderConfig(model_name="test-model", device=device),
+                )
+                Retriever(config, store=mock_store)
+
+        assert mock_embedder.call_count == 1
+
 
 class TestRetrieverRetrieve:
     """Test retrieval functionality."""

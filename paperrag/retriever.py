@@ -9,13 +9,13 @@ from pathlib import Path
 import numpy as np
 
 from paperrag.config import PaperRAGConfig
-from paperrag.embedder import Embedder
+from paperrag.embedder import Embedder, resolve_device
 from paperrag.vectorstore import VectorStore
 
 logger = logging.getLogger(__name__)
 
 # Module-level embedder cache to avoid reloading models
-_embedder_cache: dict[tuple[str, str | None], Embedder] = {}
+_embedder_cache: dict[tuple[str, str], Embedder] = {}
 
 
 @dataclass
@@ -52,8 +52,11 @@ class Retriever:
                 )
             self.store = VectorStore.load(index_dir)
 
-        # Cache embedder by (model name, device) to avoid reloading
-        cache_key = (config.embedder.model_name, config.embedder.device)
+        # Cache embedder by (model name, resolved device) to avoid reloading
+        cache_key = (
+            config.embedder.model_name,
+            resolve_device(config.embedder.device),
+        )
         if cache_key in _embedder_cache:
             logger.info("Using cached embedder for model: %s", cache_key)
             self.embedder = _embedder_cache[cache_key]

@@ -359,3 +359,87 @@ class TestVectorStoreAtomicOperations:
             assert (index_dir / "metadata.json").exists()
             assert (index_dir / "file_hashes.json").exists()
             assert (index_dir / "version.json").exists()
+
+
+DIM = 16
+
+
+def _make_chunks(n: int, file_path: str) -> list[Chunk]:
+    return [
+        Chunk(
+            chunk_id=i,
+            hash_id=f"h{i}",
+            text=f"text {i}",
+            paper_title="P",
+            section_name="S",
+            file_path=file_path,
+            file_hash="fhash",
+        )
+        for i in range(n)
+    ]
+
+
+def _make_vecs(n: int, seed: int) -> np.ndarray:
+    vecs = np.random.RandomState(seed).randn(n, DIM).astype(np.float32)
+    return vecs / np.linalg.norm(vecs, axis=1, keepdims=True)
+
+
+class TestVectorStoreSearchAndRemove:
+    """Exercise add/search/remove_by_file against a real FAISS index."""
+
+    @pytest.fixture
+    def vecs_a(self):
+        return _make_vecs(3, seed=1)
+
+    @pytest.fixture
+    def vecs_b(self):
+        return _make_vecs(2, seed=2)
+
+    @pytest.fixture
+    def store(self, tmp_path, vecs_a, vecs_b):
+        store = VectorStore(tmp_path, DIM)
+        store.add(vecs_a, _make_chunks(3, "/a.pdf"))
+        store.add(vecs_b, _make_chunks(2, "/b.pdf"))
+        return store
+
+    def test_add_and_search(self, store, vecs_a):
+        assert store.index.ntotal == 5
+        results = store.search(vecs_a[1], top_k=2)
+        assert len(results) == 2
+        meta, score = results[0]
+        assert (meta["file_path"], meta["chunk_id"]) == ("/a.pdf", 1)
+        assert score == pytest.approx(1.0, abs=1e-5)
+        assert score >= results[1][1]
+
+    def test_search_empty(self, tmp_path):
+        store = VectorStore(tmp_path, DIM)
+        assert store.search(np.zeros((1, DIM), dtype=np.float32), top_k=3) == []
+
+    def test_search_with_filter(self, store, vecs_a):
+        # The best overall match is in a.pdf, but only b.pdf may be returned.
+        results = store.search(vecs_a[0], top_k=2, file_path="/b.pdf")
+        assert [m["file_path"] for m, _ in results] == ["/b.pdf", "/b.pdf"]
+
+        results = store.search(vecs_a[0], top_k=1, file_path="/a.pdf")
+        assert [(m["file_path"], m["chunk_id"]) for m, _ in results] == [("/a.pdf", 0)]
+
+    def test_remove_by_file(self, store, vecs_b):
+        store.remove_by_file("/a.pdf")
+        assert store.index.ntotal == len(store.chunks) == 2
+
+        # Each remaining vector must still map to its own metadata.
+        for i, vec in enumerate(vecs_b):
+            meta, score = store.search(vec, top_k=1)[0]
+            assert (meta["file_path"], meta["chunk_id"]) == ("/b.pdf", i)
+            assert score == pytest.approx(1.0, abs=1e-5)
+
+    def test_remove_unknown_file_is_noop(self, store):
+        store.remove_by_file("/missing.pdf")
+        assert store.index.ntotal == len(store.chunks) == 5
+
+    def test_remove_only_file(self, tmp_path, vecs_a):
+        store = VectorStore(tmp_path, DIM)
+        store.add(vecs_a, _make_chunks(3, "/a.pdf"))
+        store.remove_by_file("/a.pdf")
+        assert store.index.ntotal == 0
+        assert store.chunks == []

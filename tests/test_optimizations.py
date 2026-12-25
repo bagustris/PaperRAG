@@ -168,12 +168,13 @@ def test_embedder_cache():
     Full caching behavior (including device-based separation) is covered by
     tests/test_retriever.py::TestRetrieverInit.
     """
+    from paperrag.embedder import resolve_device
     from paperrag.retriever import _embedder_cache
 
     _embedder_cache.clear()
 
     cfg = PaperRAGConfig()
-    cache_key = (cfg.embedder.model_name, cfg.embedder.device)
+    cache_key = (cfg.embedder.model_name, resolve_device(cfg.embedder.device))
 
     assert cache_key not in _embedder_cache
     assert isinstance(_embedder_cache, dict)
