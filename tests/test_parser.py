@@ -10,6 +10,7 @@ from paperrag.parser import (
     ParsedSection,
     ParsedPaper,
     compute_file_hash,
+    discover_pdfs,
     has_text_layer,
     compute_file_hashes_parallel,
     _normalise_heading,
@@ -398,3 +399,32 @@ Content here"""
         
         title = _extract_title_from_doc(mock_doc)
         assert title == "This is a reasonable title line"
+
+
+class TestDiscoverPdfs:
+    """Test PDF discovery on a real directory tree."""
+
+    def test_empty_directory(self, tmp_path):
+        assert discover_pdfs(tmp_path) == []
+
+    def test_recursive(self, tmp_path):
+        sub = tmp_path / "sub"
+        sub.mkdir()
+        expected = [tmp_path / "a.pdf", tmp_path / "b.pdf", sub / "d.pdf"]
+        for path in [*expected, tmp_path / "c.txt"]:
+            path.write_bytes(b"")
+
+        assert discover_pdfs(tmp_path) == expected
+
+    def test_nonexistent_path(self, tmp_path):
+        assert discover_pdfs(tmp_path / "does_not_exist") == []
+
+    def test_single_pdf_file(self, tmp_path):
+        pdf_file = tmp_path / "paper.pdf"
+        pdf_file.write_bytes(b"fake pdf")
+        assert discover_pdfs(pdf_file) == [pdf_file]
+
+    def test_single_non_pdf_file(self, tmp_path):
+        txt_file = tmp_path / "notes.txt"
+        txt_file.write_bytes(b"not a pdf")
+        assert discover_pdfs(txt_file) == []

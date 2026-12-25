@@ -53,6 +53,9 @@ build-backend = "setuptools.build_meta"
 packages = ["paperrag"]
 
 [tool.pytest.ini_options]
+markers = [
+    "integration: loads the real embedding model (deselect with -m 'not integration')",
+]
 # Filter out known third-party warnings from SWIG/Faiss
 filterwarnings = [
     "ignore:builtin type SwigPyPacked has no __module__ attribute:DeprecationWarning",

@@ -14,6 +14,11 @@ from paperrag.config import EmbedderConfig
 logger = logging.getLogger(__name__)
 
 
+def resolve_device(device: str | None) -> str:
+    """Return *device*, or the auto-detected one when it is unset."""
+    return device or ("cuda" if torch.cuda.is_available() else "cpu")
+
+
 class Embedder:
     """Wrapper around a SentenceTransformer model with batched encoding
     and deterministic seed control."""
@@ -21,7 +26,7 @@ class Embedder:
     def __init__(self, config: EmbedderConfig | None = None) -> None:
         self.config = config or EmbedderConfig()
         self._set_seed(self.config.seed)
-        device = self.config.device or ("cuda" if torch.cuda.is_available() else "cpu")
+        device = resolve_device(self.config.device)
         logger.info(
             "Loading embedding model %s on %s",
             self.config.model_name,

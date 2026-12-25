@@ -107,12 +107,12 @@ class TestEmbedder:
         mock_model.get_sentence_embedding_dimension.return_value = 384
         mock_transformer.return_value = mock_model
         
-        config = EmbedderConfig(seed=999)
-        embedder = Embedder(config)
+        with patch('paperrag.embedder.torch.manual_seed') as torch_seed, \
+                patch('paperrag.embedder.np.random.seed') as numpy_seed:
+            Embedder(EmbedderConfig(seed=999))
         
-        # Check that torch and numpy seeds were set
-        # This is hard to test directly, but we can verify the method was called
-        assert embedder.config.seed == 999
+        torch_seed.assert_called_once_with(999)
+        numpy_seed.assert_called_once_with(999)
 
     @patch('paperrag.embedder.SentenceTransformer')
     def test_embed_empty_list(self, mock_transformer):
@@ -172,21 +172,22 @@ class TestEmbedder:
         call_kwargs = mock_model.encode.call_args[1]
         assert call_kwargs['batch_size'] == 16
 
+    @pytest.mark.parametrize('normalize', [True, False])
     @patch('paperrag.embedder.SentenceTransformer')
-    def test_embed_normalize_flag(self, mock_transformer):
+    def test_embed_normalize_flag(self, mock_transformer, normalize):
         """Test that normalize flag is passed to model."""
         mock_model = MagicMock()
         mock_model.get_sentence_embedding_dimension.return_value = 384
         mock_model.encode.return_value = np.random.rand(2, 384).astype(np.float32)
         mock_transformer.return_value = mock_model
         
-        config = EmbedderConfig(normalize=False)
+        config = EmbedderConfig(normalize=normalize)
         embedder = Embedder(config)
         embedder.embed(["text1", "text2"])
         
         # Check that normalize_embeddings was passed
         call_kwargs = mock_model.encode.call_args[1]
-        assert call_kwargs['normalize_embeddings'] is False
+        assert call_kwargs['normalize_embeddings'] is normalize
 
     @patch('paperrag.embedder.SentenceTransformer')
     def test_embed_dimension_validation(self, mock_transformer):
@@ -279,3 +280,22 @@ class TestEmbedderConfig:
         assert config.normalize is True
         assert config.seed == 42
         assert config.device is None
+
+
+@pytest.mark.integration
+class TestEmbedderRealModel:
+    """Guarantees that only hold if the real model honours them."""
+
+    @pytest.fixture(scope="class")
+    def embedder(self):
+        return Embedder(EmbedderConfig())
+
+    def test_embed_deterministic(self, embedder):
+        a = embedder.embed(["deterministic check"])
+        b = embedder.embed(["deterministic check"])
+        np.testing.assert_array_almost_equal(a, b)
+
+    def test_normalised_vectors(self, embedder):
+        vecs = embedder.embed(["normalisation test", "a second, longer sentence"])
+        assert vecs.shape == (2, 384)
+        np.testing.assert_allclose(np.linalg.norm(vecs, axis=1), 1.0, atol=1e-4)

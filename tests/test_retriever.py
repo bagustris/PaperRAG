@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 
+from paperrag.chunker import Chunk
 from paperrag.config import PaperRAGConfig, RetrieverConfig, EmbedderConfig
 from paperrag.retriever import Retriever, RetrievalResult, _embedder_cache
 from paperrag.vectorstore import VectorStore
@@ -14,9 +15,9 @@ from paperrag.vectorstore import VectorStore
 
 @pytest.fixture(autouse=True)
 def _reset_embedder_cache():
-    """Retriever caches embedders in a module-level dict keyed by model name.
+    """Retriever caches embedders in a module-level dict keyed by their settings.
 
-    Most tests here use the default model name, so without clearing this
+    Most tests here use the default settings, so without clearing this
     between tests, only the first test to run actually constructs an
     Embedder mock - every later test silently gets the first test's cached
     instance instead of its own.
@@ -114,7 +115,7 @@ class TestRetrieverInit:
 
     @patch('paperrag.retriever.Embedder')
     def test_embedder_caching(self, mock_embedder):
-        """Test embedder caching by model name."""
+        """Test identical settings reuse the cached embedder."""
         mock_embedder_instance = MagicMock()
         mock_embedder_instance.dimension = 384
         mock_embedder.return_value = mock_embedder_instance
@@ -165,6 +166,136 @@ class TestRetrieverInit:
         # Repeating the cpu config should hit the cache again.
         Retriever(cpu_config, store=mock_store)
         assert mock_embedder.call_count == 2
+
+    @pytest.mark.parametrize("cuda_available, resolved", [(False, "cpu"), (True, "cuda")])
+    @pytest.mark.parametrize("auto_first", [True, False])
+    @patch('paperrag.retriever.Embedder')
+    def test_embedder_cache_resolves_auto_device(
+        self, mock_embedder, auto_first, cuda_available, resolved
+    ):
+        """device=None must share a cache entry with the device it resolves to."""
+        mock_embedder.return_value.dimension = 384
+        mock_store = MagicMock()
+        mock_store.dimension = 384
+        devices = (None, resolved) if auto_first else (resolved, None)
+
+        with patch('paperrag.embedder.torch.cuda.is_available', return_value=cuda_available):
+            for device in devices:
+                config = PaperRAGConfig(
+                    index_dir="/tmp/index",
+                    embedder=EmbedderConfig(model_name="test-model", device=device),
+                )
+                Retriever(config, store=mock_store)
+
+        assert mock_embedder.call_count == 1
+
+
+class _StubModel:
+    """Deterministic SentenceTransformer stand-in whose raw output has norm 2."""
+
+    # Unit vectors; similarity to the query is 0.9 (A), 0.8 (B) and 0.5 (C),
+    # while sim(A, B) = 0.6 and sim(A, C) = 0.35.
+    VECS = {
+        "query": (1.0, 0.0, 0.0),
+        "A": (0.9, 0.43589, 0.0),
+        "B": (0.8, -0.27530, 0.53312),
+        "C": (0.5, -0.22942, 0.83507),
+    }
+
+    def __init__(self, *args, **kwargs):
+        self.encode_calls = []
+
+    def get_sentence_embedding_dimension(self):
+        return 3
+
+    def encode(self, texts, *, normalize_embeddings, **kwargs):
+        self.encode_calls.append({"normalize_embeddings": normalize_embeddings, **kwargs})
+        vecs = np.array([self.VECS[t] for t in texts], dtype=np.float32)
+        return vecs if normalize_embeddings else 2 * vecs
+
+
+class TestEmbedderCacheSettings:
+    """A cached embedder must only be reused when every setting matches (#15)."""
+
+    @pytest.fixture(autouse=True)
+    def _stub_model(self):
+        with patch('paperrag.embedder.SentenceTransformer', _StubModel):
+            yield
+
+    @pytest.fixture
+    def store(self, tmp_path):
+        """Real FAISS store holding normalised documents A, B and C."""
+        store = VectorStore(tmp_path, 3)
+        store.add(
+            np.array([_StubModel.VECS[t] for t in "ABC"], dtype=np.float32),
+            [
+                Chunk(
+                    chunk_id=i, hash_id=t, text=t, paper_title=t,
+                    section_name="S", file_path=f"/{t}.pdf", file_hash=t,
+                )
+                for i, t in enumerate("ABC")
+            ],
+        )
+        return store
+
+    @staticmethod
+    def _config(retriever=None, **embedder):
+        return PaperRAGConfig(
+            index_dir="/tmp/index",
+            embedder=EmbedderConfig(**{"device": "cpu", **embedder}),
+            retriever=retriever or RetrieverConfig(),
+        )
+
+    @pytest.mark.parametrize(
+        "override",
+        [{"model_name": "other"}, {"device": "cuda"}, {"normalize": False},
+         {"batch_size": 8}, {"seed": 77}],
+    )
+    def test_each_setting_gets_its_own_entry(self, store, override):
+        base = Retriever(self._config(), store=store)
+        other = Retriever(self._config(**override), store=store)
+
+        assert other.embedder is not base.embedder
+        for name, value in override.items():
+            assert getattr(other.embedder.config, name) == value
+        assert Retriever(self._config(), store=store).embedder is base.embedder
+
+    def test_encode_and_seed_use_requested_settings(self, store):
+        Retriever(self._config(normalize=False, batch_size=64, seed=42), store=store)
+        with patch('paperrag.embedder.torch.manual_seed') as torch_seed, \
+                patch('paperrag.embedder.np.random.seed') as numpy_seed:
+            retriever = Retriever(
+                self._config(normalize=True, batch_size=8, seed=77), store=store
+            )
+        torch_seed.assert_called_once_with(77)
+        numpy_seed.assert_called_once_with(77)
+
+        retriever.retrieve("query")
+        (call,) = retriever.embedder.model.encode_calls
+        assert call["normalize_embeddings"] is True
+        assert call["batch_size"] == 8
+
+    @pytest.mark.parametrize(
+        "settings, expected",
+        [
+            (RetrieverConfig(top_k=3, score_threshold=0.85), ["A"]),
+            (RetrieverConfig(top_k=2, use_mmr=True, mmr_lambda=0.5), ["A", "B"]),
+        ],
+        ids=["threshold", "mmr"],
+    )
+    def test_warm_cache_does_not_change_results(self, store, settings, expected):
+        Retriever(self._config(normalize=False), store=store)
+        retriever = Retriever(self._config(settings, normalize=True), store=store)
+        assert [r.text for r in retriever.retrieve("query")] == expected
+
+    def test_mutating_caller_config_leaves_cached_embedder_alone(self, store):
+        config = self._config(normalize=True)
+        first = Retriever(config, store=store)
+        config.embedder.normalize = False
+
+        assert first.embedder.config.normalize is True
+        assert Retriever(config, store=store).embedder is not first.embedder
+        assert Retriever(self._config(normalize=True), store=store).embedder is first.embedder
 
 
 class TestRetrieverRetrieve:
