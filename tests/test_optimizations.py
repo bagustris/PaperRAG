@@ -163,9 +163,9 @@ def test_parallel_hashing_function():
 
 
 def test_embedder_cache():
-    """Test that the embedder cache dict exists and is keyed by (model_name, device).
+    """Test that the embedder cache dict exists and is keyed by all embedder settings.
 
-    Full caching behavior (including device-based separation) is covered by
+    Full caching behavior (including separation by setting) is covered by
     tests/test_retriever.py::TestRetrieverInit.
     """
     from paperrag.embedder import resolve_device
@@ -174,7 +174,10 @@ def test_embedder_cache():
     _embedder_cache.clear()
 
     cfg = PaperRAGConfig()
-    cache_key = (cfg.embedder.model_name, resolve_device(cfg.embedder.device))
+    emb = cfg.embedder
+    cache_key = (
+        emb.model_name, resolve_device(emb.device), emb.normalize, emb.batch_size, emb.seed
+    )
 
     assert cache_key not in _embedder_cache
     assert isinstance(_embedder_cache, dict)

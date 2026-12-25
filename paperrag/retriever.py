@@ -14,8 +14,9 @@ from paperrag.vectorstore import VectorStore
 
 logger = logging.getLogger(__name__)
 
-# Module-level embedder cache to avoid reloading models
-_embedder_cache: dict[tuple[str, str], Embedder] = {}
+# Module-level embedder cache to avoid reloading models, keyed by every
+# EmbedderConfig setting: (model_name, resolved device, normalize, batch_size, seed)
+_embedder_cache: dict[tuple[str, str, bool, int, int], Embedder] = {}
 
 
 @dataclass
@@ -52,16 +53,16 @@ class Retriever:
                 )
             self.store = VectorStore.load(index_dir)
 
-        # Cache embedder by (model name, resolved device) to avoid reloading
-        cache_key = (
-            config.embedder.model_name,
-            resolve_device(config.embedder.device),
-        )
+        # Reuse an embedder only if all of its settings match, not just the model
+        cfg = config.embedder
+        device = resolve_device(cfg.device)
+        cache_key = (cfg.model_name, device, cfg.normalize, cfg.batch_size, cfg.seed)
         if cache_key in _embedder_cache:
             logger.info("Using cached embedder for model: %s", cache_key)
             self.embedder = _embedder_cache[cache_key]
         else:
-            self.embedder = Embedder(config.embedder)
+            # Copy so later changes to the caller's config can't desync the key
+            self.embedder = Embedder(cfg.model_copy(update={"device": device}))
             _embedder_cache[cache_key] = self.embedder
 
         if self.embedder.dimension != self.store.dimension:
