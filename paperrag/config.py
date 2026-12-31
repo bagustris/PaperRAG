@@ -314,6 +314,9 @@ class LLMConfig(BaseModel):
 class PaperRAGConfig(BaseModel):
     """Top-level configuration."""
 
+    # So that "~" in an input_dir set later (.paperragrc, --input-dir) is expanded
+    model_config = {"validate_assignment": True}
+
     input_dir: str = Field(default_factory=_default_input_dir)
     _index_dir: str | None = None  # Private field for custom index directory
 

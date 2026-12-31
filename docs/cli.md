@@ -35,10 +35,11 @@ paperrag index [OPTIONS]
 | `--input-dir PATH` | `-d` | PDF directory (default: `~/Documents/Mendeley Desktop`) |
 | `--index-dir PATH` | `-i` | Index directory (default: `<input-dir>/.paperrag-index`) |
 | `--force` | `-f` | Force full re-index |
-| `--checkpoint-interval N` | `-c` | Save index every N PDFs (0 to disable) |
+| `--checkpoint-interval N` | `-c` | Save index every N PDFs (0 to disable; default: after every batch of 5) |
 | `--workers N` | `-w` | Number of parallel workers (0 = auto-detect) |
 | `--ocr MODE` | | OCR mode: `auto` (default), `always`, `never` |
 | `--manifest PATH` | | CSV manifest file with paper metadata |
+| `--embed-model NAME` | | Embedding model name or local folder. A model other than that of the existing index rebuilds the index. Queries always use the model of the index. |
 
 ### Examples
 
