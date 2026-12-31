@@ -361,11 +361,18 @@ def _find_free_port() -> int:
         return s.getsockname()[1]
 
 
-def _wait_for_llama_server(port: int, timeout: float = 120.0) -> bool:
-    """Poll ``http://localhost:{port}/health`` until the server is ready."""
+def _wait_for_llama_server(
+    port: int, timeout: float = 120.0, proc: subprocess.Popen | None = None
+) -> bool:
+    """Poll ``http://localhost:{port}/health`` until the server is ready.
+
+    Gives up at once when *proc*, the server process, has exited.
+    """
     url = f"http://localhost:{port}/health"
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return False
         try:
             with urllib.request.urlopen(url, timeout=2):
                 return True
@@ -439,7 +446,7 @@ def _get_or_start_llama_server(model_path: str, ctx_size: int, n_gpu_layers: int
                 cmd, stdout=subprocess.DEVNULL, stderr=log_fh
             )
 
-        if _wait_for_llama_server(port, timeout=_server_timeout):
+        if _wait_for_llama_server(port, timeout=_server_timeout, proc=proc):
             # Register in the cache — cleanup is handled by _cleanup_llama_servers
             _llama_server_procs[cache_key] = proc
             logger.info("llama-server ready on port %d", port)
@@ -449,13 +456,13 @@ def _get_or_start_llama_server(model_path: str, ctx_size: int, n_gpu_layers: int
 
         # Server did not become ready — check if it died immediately (port race)
         # or just timed out (model loading issue)
+        server_failed_immediately = proc.poll() is not None
         proc.terminate()
         try:
             return_code = proc.wait(timeout=_PROC_WAIT_TIMEOUT)
         except subprocess.TimeoutExpired:
             proc.kill()
             return_code = proc.wait()
-        server_failed_immediately = return_code != 0
         if server_failed_immediately and attempt < _MAX_PORT_RETRIES:
             logger.warning(
                 "llama-server exited (rc=%d) on port %d; retrying with a new port ...",
@@ -469,9 +476,12 @@ def _get_or_start_llama_server(model_path: str, ctx_size: int, n_gpu_layers: int
                 pass
             continue
         # Either timed out (model issue) or exhausted retries
+        reason = (
+            f"exited with code {return_code}" if server_failed_immediately
+            else f"was not ready within {int(_server_timeout)}s"
+        )
         raise RuntimeError(
-            f"llama-server failed to start on port {port} within "
-            f"{int(_server_timeout)}s. "
+            f"llama-server failed to start on port {port}: it {reason}. "
             f"Check server log for details: {log_path}\n"
             "Also verify the model file is valid and llama-server is installed "
             "(brew install llama-cpp)."

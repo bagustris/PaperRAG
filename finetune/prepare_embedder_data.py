@@ -43,7 +43,7 @@ def load_chunks(index_dir: Path) -> list[dict]:
 
 def heuristic_queries(chunks: list[dict]) -> list[dict]:
     """Build queries from paper title and section name — no LLM required."""
-    skip_sections = {"references", "bibliography", "acknowledgments", "acknowledgements", ""}
+    skip_sections = {"references", "bibliography", "acknowledgments", "acknowledgement", ""}
     pairs = []
     for c in chunks:
         section = (c.get("section_name") or "").strip()
@@ -68,7 +68,7 @@ def llm_queries(chunks: list[dict], model: str) -> list[dict]:
     from openai import OpenAI
     client = OpenAI(base_url="http://localhost:11434/v1", api_key="ollama")
 
-    skip_sections = {"references", "bibliography", "acknowledgments", "acknowledgements", ""}
+    skip_sections = {"references", "bibliography", "acknowledgments", "acknowledgement", ""}
     pairs = []
     total = len(chunks)
     for i, c in enumerate(chunks):
@@ -135,7 +135,7 @@ def save_splits(pairs: list[dict], output: Path, val_ratio: float) -> None:
     train_pairs = pairs[n_val:]
 
     output.parent.mkdir(parents=True, exist_ok=True)
-    val_path = output.with_name(output.stem + "_val" + output.suffix)
+    val_path = output.with_name(output.stem.removesuffix("_train") + "_val" + output.suffix)
 
     def _write(path: Path, data: list[dict]) -> None:
         with open(path, "w") as f:

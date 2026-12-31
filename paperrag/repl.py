@@ -15,10 +15,17 @@ from prompt_toolkit.completion import CompleteEvent, Completer, Completion, Path
 from prompt_toolkit.document import Document
 from prompt_toolkit.history import FileHistory
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from paperrag import __version__
-from paperrag.config import PaperRAGConfig, load_rc, PROMPT_PRESETS, PRESET_MAX_TOKENS
+from paperrag.config import (
+    PRESET_MAX_TOKENS,
+    PROMPT_PRESETS,
+    PaperRAGConfig,
+    index_embed_model,
+    load_rc,
+)
 
 console = Console()
 
@@ -281,7 +288,7 @@ def start_repl(
         if cmd_parts[0] == "/index":
             if len(cmd_parts) == 2:
                 new_path = cmd_parts[1].strip()
-                path_obj = Path(new_path)
+                path_obj = Path(new_path).expanduser()
                 if not path_obj.exists():
                     console.print(f"[red]Path does not exist: {new_path}[/red]")
                     continue
@@ -342,7 +349,7 @@ def start_repl(
             continue
 
         if cmd_parts[0] == "/topk":
-            if len(cmd_parts) == 2 and cmd_parts[1].isdigit():
+            if len(cmd_parts) == 2 and cmd_parts[1].isdigit() and int(cmd_parts[1]) > 0:
                 top_k = int(cmd_parts[1])
                 cfg.retriever.top_k = top_k
                 console.print(f"top-k set to [cyan]{top_k}[/cyan]")
@@ -449,7 +456,7 @@ def start_repl(
                 console.print("[yellow]No Q&A in this session yet.[/yellow]")
                 continue
             if len(cmd_parts) == 2:
-                export_path = Path(cmd_parts[1].strip())
+                export_path = Path(cmd_parts[1].strip()).expanduser()
             else:
                 import datetime as _dt
                 stamp = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -500,7 +507,7 @@ def start_repl(
                         cfg.llm.model_name = str(gguf_files[0])
                         console.print(f"Model: [cyan]{gguf_files[0].name}[/cyan]  Backend: [yellow]llama.cpp[/yellow]")
                         if cfg.llm.n_gpu_layers == 0:
-                            console.print("[dim]Tip: /n-gpu-layers -1 to offload all layers to GPU[/dim]")
+                            console.print("[dim]Tip: /n-gpu-layers 99 to offload all layers to GPU[/dim]")
                     else:
                         console.print(f"[yellow]Multiple GGUF files found — pick one:[/yellow]")
                         for i, f in enumerate(gguf_files, 1):
@@ -510,14 +517,14 @@ def start_repl(
                         cfg.llm.model_name = expanded_str
                         console.print(f"Model: [cyan]{expanded.name}[/cyan]  Backend: [yellow]llama.cpp[/yellow]")
                         if cfg.llm.n_gpu_layers == 0:
-                            console.print("[dim]Tip: /n-gpu-layers -1 to offload all layers to GPU[/dim]")
+                            console.print("[dim]Tip: /n-gpu-layers 99 to offload all layers to GPU[/dim]")
                     else:
                         console.print(f"[red]GGUF file not found: {expanded_str}[/red]")
                 elif _is_hf_model(expanded_str):
                     cfg.llm.model_name = expanded_str
                     console.print(f"Model: [cyan]{expanded_str}[/cyan]  Backend: [yellow]llama.cpp[/yellow] [dim](GGUF downloaded from HuggingFace on first query)[/dim]")
                     if cfg.llm.n_gpu_layers == 0:
-                        console.print("[dim]Tip: /n-gpu-layers -1 to offload all layers to GPU[/dim]")
+                        console.print("[dim]Tip: /n-gpu-layers 99 to offload all layers to GPU[/dim]")
                 else:
                     cfg.llm.model_name = expanded_str
                     console.print(f"Model: [cyan]{expanded_str}[/cyan]  Backend: [green]Ollama[/green]")
@@ -672,10 +679,10 @@ def _handle_query(
             if len(snippet) > 200:
                 snippet = snippet[:197].rstrip() + "..."
             console.print(
-                f"  [cyan][{i}][/cyan] {filename} | {result.section_name} | "
+                f"  [cyan][{i}][/cyan] {escape(filename)} | {result.section_name} | "
                 f"chunk {result.chunk_id} [dim]({result.score:.2f})[/dim]"
             )
-            console.print(f"      {snippet}")
+            console.print(f"      {escape(snippet)}")
             entries.append(
                 f"[{i}] {filename} | {result.section_name} | "
                 f"chunk {result.chunk_id} | score={result.score:.2f}\n{snippet}"
@@ -699,7 +706,7 @@ def _handle_query(
     for file_path, label in seen_files.items():
         filename = Path(file_path).name
         best_score = max(r.score for r in results if r.file_path == file_path)
-        console.print(f"  [cyan][{label}][/cyan] {filename} [dim]({best_score:.2f})[/dim]")
+        console.print(f"  [cyan][{label}][/cyan] {escape(filename)} [dim]({best_score:.2f})[/dim]")
 
     full_answer = ""
     try:
@@ -812,6 +819,9 @@ def _handle_index(cfg: PaperRAGConfig) -> None:
 
     is_single_file = pdf_dir.is_file()
 
+    # Vectors of different models cannot be mixed: keep to the model of the index
+    if VectorStore.exists(idx_dir):
+        cfg.embedder.model_name = index_embed_model(idx_dir) or cfg.embedder.model_name
     embedder = Embedder(cfg.embedder)
 
     if VectorStore.exists(idx_dir):
@@ -847,6 +857,7 @@ def _handle_index(cfg: PaperRAGConfig) -> None:
         if stored_hash is None or stored_hash != current_hash:
             if stored_hash is not None:
                 store.remove_by_file(str(pdf))
+                del store.file_hashes[str(pdf)]  # set again once it is indexed
             to_index.append(pdf)
 
     if not to_index and not stale:
@@ -881,7 +892,7 @@ def _handle_index(cfg: PaperRAGConfig) -> None:
         console.print(f"  [{i}/{total}] {pdf_path.name}", highlight=False)
 
         if error:
-            console.print(f"    [red]Error: {error}[/red]")
+            console.print(f"    [red]Error: {escape(error)}[/red]")
             continue
         if not chunks:
             console.print(f"    [yellow]No chunks produced, skipping.[/yellow]")

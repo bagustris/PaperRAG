@@ -8,7 +8,7 @@ import tomllib
 from pathlib import Path
 from typing import Literal
 
-from pydantic import AliasChoices, BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
 
 _rc_logger = logging.getLogger(__name__)
 
@@ -102,6 +102,24 @@ def apply_rc(cfg: "PaperRAGConfig", overrides: dict) -> None:
             setattr(cfg, parts[0], casted)
 
 
+def resolve_embed_model(name: str) -> str:
+    """Make a local model folder absolute, so that it is found from any directory."""
+    path = Path(name).expanduser()
+    return str(path.resolve()) if path.is_dir() else name
+
+
+def index_embed_model(index_dir: Path) -> str | None:
+    """Return the embedding model the index was built with, or None if unknown."""
+    snapshot = index_dir / "config_snapshot.json"
+    if not snapshot.is_file():
+        return None
+    try:
+        return resolve_embed_model(PaperRAGConfig.load_snapshot(snapshot).embedder.model_name)
+    except Exception as exc:
+        _rc_logger.warning("Could not load config snapshot: %s", exc)
+        return None
+
+
 def _default_input_dir() -> str:
     return str(Path.home() / "Documents" / "Mendeley Desktop")
 
@@ -126,6 +144,16 @@ class ChunkerConfig(BaseModel):
 
     chunk_size: int = Field(default=1000, ge=100)
     chunk_overlap: int = Field(default=200, ge=0)
+
+    @model_validator(mode="after")
+    def _overlap_below_size(self) -> "ChunkerConfig":
+        # The window moves by size - overlap: at 0 or less, chunking never ends
+        if self.chunk_overlap >= self.chunk_size:
+            raise ValueError(
+                f"chunk_overlap ({self.chunk_overlap}) must be smaller than "
+                f"chunk_size ({self.chunk_size})"
+            )
+        return self
 
 
 class EmbedderConfig(BaseModel):
@@ -285,6 +313,9 @@ class LLMConfig(BaseModel):
 
 class PaperRAGConfig(BaseModel):
     """Top-level configuration."""
+
+    # So that "~" in an input_dir set later (.paperragrc, --input-dir) is expanded
+    model_config = {"validate_assignment": True}
 
     input_dir: str = Field(default_factory=_default_input_dir)
     _index_dir: str | None = None  # Private field for custom index directory

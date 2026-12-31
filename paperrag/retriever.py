@@ -8,11 +8,14 @@ from pathlib import Path
 
 import numpy as np
 
-from paperrag.config import PaperRAGConfig
+from paperrag.config import PaperRAGConfig, index_embed_model
 from paperrag.embedder import Embedder, resolve_device
 from paperrag.vectorstore import VectorStore
 
 logger = logging.getLogger(__name__)
+
+# How many times top_k to fetch when the per-paper limit leaves free places
+RERANK_FETCH_FACTOR = 10
 
 # Module-level embedder cache to avoid reloading models, keyed by every
 # EmbedderConfig setting: (model_name, resolved device, normalize, batch_size, seed)
@@ -53,6 +56,12 @@ class Retriever:
                 )
             self.store = VectorStore.load(index_dir)
 
+        # Queries must be embedded with the model that the index was built with
+        index_model = index_embed_model(Path(self.store.index_dir))
+        if index_model and index_model != config.embedder.model_name:
+            logger.info("Using the embedding model of the index: %s", index_model)
+            config.embedder.model_name = index_model
+
         # Reuse an embedder only if all of its settings match, not just the model
         cfg = config.embedder
         device = resolve_device(cfg.device)
@@ -92,6 +101,25 @@ class Retriever:
             return self._retrieve_mmr(query_vec, k, file_path=file_path)
         
         # Standard similarity search
+        results = self._search(query_vec, k, file_path)
+
+        # Apply per-paper limit (simple re-ranking)
+        # Skip reranking if we're focused on a single paper
+        if not file_path:
+            limited = self._rerank_by_paper(results)
+            if len(limited) < len(results) == k:
+                # The limit dropped hits from a full page: fill up from further down
+                results = self._search(query_vec, k * RERANK_FETCH_FACTOR, file_path)
+                limited = self._rerank_by_paper(results)[:k]
+            results = limited
+
+        logger.info("Retrieved %d results for query: %.80s", len(results), query)
+        return results
+
+    def _search(
+        self, query_vec: np.ndarray, k: int, file_path: str | None
+    ) -> list[RetrievalResult]:
+        """Return the top-k hits that reach the score threshold."""
         raw = self.store.search(query_vec, top_k=k, file_path=file_path)
 
         results: list[RetrievalResult] = []
@@ -110,13 +138,6 @@ class Retriever:
                     chunk_id=meta["chunk_id"],
                 )
             )
-        
-        # Apply per-paper limit (simple re-ranking)
-        # Skip reranking if we're focused on a single paper
-        if not file_path:
-            results = self._rerank_by_paper(results)
-        
-        logger.info("Retrieved %d results for query: %.80s", len(results), query)
         return results
 
     def _retrieve_mmr(

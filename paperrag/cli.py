@@ -14,6 +14,7 @@ import multiprocessing
 import psutil
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 from tqdm import tqdm
 
@@ -23,7 +24,15 @@ try:
 except RuntimeError:
     pass
 
-from paperrag.config import PaperRAGConfig, load_rc, apply_rc, PROMPT_PRESETS, PRESET_MAX_TOKENS
+from paperrag.config import (
+    PRESET_MAX_TOKENS,
+    PROMPT_PRESETS,
+    PaperRAGConfig,
+    apply_rc,
+    index_embed_model,
+    load_rc,
+    resolve_embed_model,
+)
 from paperrag import __version__
 
 EXAMPLES_EPILOG = (
@@ -83,6 +92,14 @@ def version_callback(value: bool) -> None:
         console.print(f"[bold]PaperRAG[/bold] version [cyan]{__version__}[/cyan]")
         console.print(MIT_LICENSE)
         raise typer.Exit()
+
+
+def _find_index_dir(path: str) -> str:
+    """Return *path*, or its .paperrag-index subfolder if the index is in there."""
+    subdir = Path(path) / ".paperrag-index"
+    if not (Path(path) / "version.json").exists() and (subdir / "version.json").exists():
+        return str(subdir)
+    return path
 
 
 def _print_gpu_info() -> None:
@@ -145,6 +162,7 @@ def entrypoint(
         "--top-k",
         "--topk",
         "-k",
+        min=1,
         help="Number of chunks to retrieve for context (default: 3)",
     ),
     model: str = typer.Option(
@@ -303,7 +321,7 @@ def index(
         None,
         "--checkpoint-interval",
         "-c",
-        help="Save index every N PDFs (0 to disable checkpointing)",
+        help="Save index every N PDFs (0 to disable checkpointing, default: every batch of 5)",
     ),
     workers: int = typer.Option(
         None, "--workers", "-w", help="Number of parallel workers (0 = auto-detect)"
@@ -362,7 +380,20 @@ def index(
         cfg.indexing.n_workers = workers
     if embed_model:
         cfg.embedder.model_name = embed_model
+    cfg.embedder.model_name = resolve_embed_model(cfg.embedder.model_name)
+    if embed_model:
         console.print(f"[cyan]Embed model: {cfg.embedder.model_name}[/cyan]")
+
+    manifest_data = None
+    if manifest:
+        cfg.parser.manifest_file = manifest
+    if cfg.parser.manifest_file:
+        manifest_path = Path(cfg.parser.manifest_file).expanduser()
+        if not manifest_path.is_file():
+            console.print(f"[red]Error: manifest not found: {manifest_path}[/red]")
+            raise typer.Exit(1)
+        manifest_data = load_manifest(manifest_path)
+        console.print(f"Manifest: metadata for [green]{len(manifest_data)}[/green] PDF(s)")
 
     # Set OCR mode with validation
     ocr_lower = ocr.lower()
@@ -394,6 +425,20 @@ def index(
     else:
         console.print(f"Found [green]{len(pdfs)}[/green] PDF(s) in {pdf_dir}")
 
+    # Vectors of different models cannot be mixed: a newly requested model means a
+    # full rebuild, otherwise the index keeps the model that it was built with
+    if VectorStore.exists(idx_dir) and not force:
+        index_model = index_embed_model(idx_dir)
+        if index_model and index_model != cfg.embedder.model_name:
+            if embed_model or "embed-model" in global_rc or "embed-model" in local_rc:
+                console.print(
+                    f"[yellow]Embedding model changed from {index_model} - rebuilding index.[/yellow]"
+                )
+                force = True
+            else:
+                cfg.embedder.model_name = index_model
+                console.print(f"[dim]Using the embedding model of the index: {index_model}[/dim]")
+
     _print_gpu_info()
     embedder = Embedder(cfg.embedder)
 
@@ -420,10 +465,7 @@ def index(
             )
 
     # Determine which files need (re)indexing - use parallel hashing
-    if workers is None:
-        n_workers = cfg.indexing.get_n_workers()
-    else:
-        n_workers = workers if workers > 0 else 1
+    n_workers = max(1, cfg.indexing.get_n_workers())
 
     cfg.indexing.n_workers = n_workers
 
@@ -437,6 +479,7 @@ def index(
         if force or stored_hash is None or stored_hash != current_hash:
             if stored_hash is not None:
                 store.remove_by_file(str(pdf))
+                del store.file_hashes[str(pdf)]  # set again once it is indexed
             to_index.append(pdf)
 
     if not to_index and not stale:
@@ -457,6 +500,7 @@ def index(
     total_files = len(to_index)
     total_chunks = 0
     total_successes = 0
+    saved_successes = 0
     total_failures = 0
     failed_pdfs: list[tuple[str, str]] = []  # (pdf_path, error_message)
 
@@ -513,7 +557,12 @@ def index(
 
         # Parallel parse + chunk phase for this batch
         parsed_results = parallel_process_pdfs(
-            batch, cfg.parser, cfg.chunker, n_workers, timeout=cfg.indexing.pdf_timeout
+            batch,
+            cfg.parser,
+            cfg.chunker,
+            n_workers,
+            timeout=cfg.indexing.pdf_timeout,
+            manifest=manifest_data,
         )
 
         # Sequential embed + add phase with comprehensive error handling
@@ -597,35 +646,43 @@ def index(
             f"[red]{batch_failures} failed[/red], {batch_chunks} chunks added"
         )
 
-        # Save after every batch for resumption with retry logic
-        max_retries = 3
-        save_success = False
-        for retry in range(max_retries):
-            try:
-                store.save(config=cfg)
-                console.print(
-                    f"✓ Checkpoint saved: [cyan]{total_successes}/{total_files}[/cyan] PDFs indexed "
-                    f"([dim]{total_chunks} total chunks[/dim])"
-                )
-                save_success = True
-                break
-            except Exception as e:
-                if retry < max_retries - 1:
-                    logger.warning(
-                        "Failed to save index (attempt %d/%d): %s",
-                        retry + 1,
-                        max_retries,
-                        e,
+        # Save after every batch (or as asked with --checkpoint-interval) for resumption
+        # with retry logic
+        if checkpoint_interval is None:
+            save_due = True
+        else:
+            unsaved = total_successes - saved_successes
+            save_due = 0 < checkpoint_interval <= unsaved
+        if save_due:
+            max_retries = 3
+            save_success = False
+            for retry in range(max_retries):
+                try:
+                    store.save(config=cfg)
+                    console.print(
+                        f"✓ Checkpoint saved: [cyan]{total_successes}/{total_files}[/cyan] PDFs indexed "
+                        f"([dim]{total_chunks} total chunks[/dim])"
                     )
-                else:
-                    logger.error(
-                        "Failed to save index after %d attempts: %s", max_retries, e
-                    )
+                    save_success = True
+                    saved_successes = total_successes
+                    break
+                except Exception as e:
+                    if retry < max_retries - 1:
+                        logger.warning(
+                            "Failed to save index (attempt %d/%d): %s",
+                            retry + 1,
+                            max_retries,
+                            e,
+                        )
+                    else:
+                        logger.error(
+                            "Failed to save index after %d attempts: %s", max_retries, e
+                        )
 
-        if not save_success:
-            console.print("[red]Critical: Failed to save index checkpoint![/red]")
-            if not cfg.indexing.continue_on_error:
-                raise typer.Exit(1)
+            if not save_success:
+                console.print("[red]Critical: Failed to save index checkpoint![/red]")
+                if not cfg.indexing.continue_on_error:
+                    raise typer.Exit(1)
 
         # Memory cleanup between batches
         if cfg.indexing.enable_gc_per_batch:
@@ -683,6 +740,7 @@ def review(
         "--top-k",
         "--topk",
         "-k",
+        min=1,
         help="Number of chunks to retrieve for context (default: 3)",
     ),
     threshold: float = typer.Option(
@@ -815,7 +873,9 @@ def review(
 @app.command()
 def query(
     question: str = typer.Argument(..., help="Your question"),
-    top_k: int = typer.Option(3, "--top-k", "-k"),
+    top_k: int = typer.Option(
+        None, "--top-k", "--topk", "-k", min=1, help="Number of chunks to retrieve (default: 3)"
+    ),
     threshold: float = typer.Option(
         None, "--threshold", "-t", help="Minimum similarity score threshold (0.0-1.0)"
     ),
@@ -851,6 +911,7 @@ def query(
     from paperrag.retriever import Retriever
 
     cfg = PaperRAGConfig()
+    cfg.retriever.top_k = 3  # default of the one-shot commands
 
     # Load .paperragrc: global first, then local overrides
     global_rc = load_rc(Path.home() / ".paperragrc")
@@ -859,7 +920,9 @@ def query(
     apply_rc(cfg, local_rc)
 
     # Resolve effective index_dir: CLI arg takes priority over RC
-    effective_index_dir = index_dir or cfg._index_dir
+    if index_dir:
+        cfg.index_dir = index_dir
+    effective_index_dir = cfg._index_dir
 
     # Query mode requires index_dir (from CLI or .paperragrc)
     if not effective_index_dir:
@@ -869,6 +932,8 @@ def query(
             "[dim]Tip: set index-dir in ~/.paperragrc to skip this flag[/dim]"
         )
         raise typer.Exit(1)
+
+    effective_index_dir = cfg.index_dir = _find_index_dir(effective_index_dir)
 
     if input_dir:
         cfg.input_dir = input_dir
@@ -881,9 +946,6 @@ def query(
                 cfg.input_dir = loaded_cfg.input_dir
             except Exception:
                 pass  # Fallback to default if load fails
-
-    if index_dir:
-        cfg.index_dir = index_dir
 
     if model:
         cfg.llm.model_name = model
@@ -915,7 +977,7 @@ def query(
     import time
 
     t0 = time.perf_counter()
-    results = retriever.retrieve(question, top_k=top_k)
+    results = retriever.retrieve(question, top_k=top_k or cfg.retriever.top_k)
     t_retrieval = time.perf_counter() - t0
 
     if not results:
@@ -932,10 +994,10 @@ def query(
             if len(snippet) > 200:
                 snippet = snippet[:197].rstrip() + "..."
             console.print(
-                f"  [cyan][{i}][/cyan] {filename} | {result.section_name} | "
+                f"  [cyan][{i}][/cyan] {escape(filename)} | {result.section_name} | "
                 f"chunk {result.chunk_id} [dim]({result.score:.2f})[/dim]"
             )
-            console.print(f"      {snippet}")
+            console.print(f"      {escape(snippet)}")
         console.print(f"\n[dim]Retrieval only: {t_retrieval:.2f}s[/dim]\n")
         return
 
@@ -953,7 +1015,7 @@ def query(
         filename = PathlibPath(file_path).name
         best_score = max(r.score for r in results if r.file_path == file_path)
         console.print(
-            f"  [cyan][{label}][/cyan] {filename} [dim]({best_score:.2f})[/dim]"
+            f"  [cyan][{label}][/cyan] {escape(filename)} [dim]({best_score:.2f})[/dim]"
         )
 
     context_chunks = [r.text for r in results]
@@ -997,7 +1059,9 @@ def query(
 @app.command()
 def evaluate(
     benchmark_file: str = typer.Argument(..., help="JSONL benchmark file"),
-    top_k: int = typer.Option(3, "--top-k", "-k"),
+    top_k: int = typer.Option(
+        None, "--top-k", "--topk", "-k", min=1, help="Number of chunks to retrieve (default: 3)"
+    ),
     input_dir: str = typer.Option(
         None, "--input-dir", "-d", help="PDF directory or single PDF file"
     ),
@@ -1015,10 +1079,17 @@ def evaluate(
     from paperrag.retriever import Retriever
 
     cfg = PaperRAGConfig()
+    cfg.retriever.top_k = 3  # default of the one-shot commands
+
+    # Load .paperragrc: global first, then local overrides
+    apply_rc(cfg, load_rc(Path.home() / ".paperragrc"))
+    apply_rc(cfg, load_rc(Path.cwd() / ".paperragrc"))
     if input_dir:
         cfg.input_dir = input_dir
+        cfg._index_dir = None  # its own index, not the one of .paperragrc
     if index_dir:
         cfg.index_dir = index_dir
+    cfg.index_dir = _find_index_dir(cfg.index_dir)
 
     try:
         retriever = Retriever(cfg)
@@ -1028,6 +1099,7 @@ def evaluate(
 
     from paperrag.benchmark import evaluate as run_eval
 
+    top_k = top_k or cfg.retriever.top_k
     results = run_eval(
         benchmark_file,
         retriever_fn=lambda q: retriever.retrieve_file_paths(q, top_k=top_k),
@@ -1042,11 +1114,13 @@ def evaluate(
 @app.command()
 def export(
     query: str = typer.Option(None, "--query", "-q", help="Question to query"),
-    output_path: str = typer.Option(..., "--output", help="Output file path"),
+    output_path: str = typer.Option(..., "--output", "-o", help="Output file path"),
     format: str = typer.Option(
         "markdown", "--format", help="Export format (markdown, csv, json)"
     ),
-    top_k: int = typer.Option(3, "--top-k", "-k"),
+    top_k: int = typer.Option(
+        None, "--top-k", "--topk", "-k", min=1, help="Number of chunks to retrieve (default: 3)"
+    ),
     threshold: float = typer.Option(
         None, "--threshold", "-t", help="Minimum similarity score threshold (0.0-1.0)"
     ),
@@ -1075,6 +1149,11 @@ def export(
         raise typer.Exit(1)
 
     cfg = PaperRAGConfig()
+    cfg.retriever.top_k = 3  # default of the one-shot commands
+
+    # Load .paperragrc: global first, then local overrides
+    apply_rc(cfg, load_rc(Path.home() / ".paperragrc"))
+    apply_rc(cfg, load_rc(Path.cwd() / ".paperragrc"))
     if input_dir:
         cfg.input_dir = input_dir
     if index_dir:
@@ -1084,6 +1163,9 @@ def export(
     if not cfg._index_dir:
         console.print("[red]Error: --index-dir is required for export command[/red]")
         raise typer.Exit(1)
+    cfg.index_dir = _find_index_dir(cfg.index_dir)
+    if threshold is not None:
+        cfg.retriever.score_threshold = threshold
 
     try:
         retriever = Retriever(cfg)
@@ -1094,7 +1176,7 @@ def export(
     # Get retrieval results
     results = retriever.retrieve(
         query,
-        top_k=top_k,
+        top_k=top_k or cfg.retriever.top_k,
     )
 
     # Convert results for export
@@ -1122,10 +1204,19 @@ def status(
 
     cfg = PaperRAGConfig()
 
+    # Load .paperragrc: global first, then local overrides
+    apply_rc(cfg, load_rc(Path.home() / ".paperragrc"))
+    apply_rc(cfg, load_rc(Path.cwd() / ".paperragrc"))
+
     if index_dir:
         cfg.index_dir = index_dir
+    elif cfg._index_dir is None:
+        # Look in the current directory first, as the REPL does
+        cwd_index = _find_index_dir(str(Path.cwd()))
+        if VectorStore.exists(Path(cwd_index)):
+            cfg.index_dir = cwd_index
 
-    idx_path = Path(cfg.index_dir).resolve()
+    idx_path = Path(_find_index_dir(cfg.index_dir)).resolve()
 
     if not VectorStore.exists(idx_path):
         console.print("[red]No index found at specified location.[/red]")
@@ -1137,6 +1228,14 @@ def status(
     except Exception as e:
         console.print(f"[red]Error loading index: {e}[/red]")
         raise typer.Exit(1)
+
+    # The index knows which PDF directory it was built from
+    snapshot_path = idx_path / "config_snapshot.json"
+    if snapshot_path.exists():
+        try:
+            cfg.input_dir = PaperRAGConfig.load_snapshot(snapshot_path).input_dir
+        except Exception as e:
+            logger.warning("Could not load config snapshot: %s", e)
 
     # Create status table
     table = Table(title="✓ [bold]Index Status[/bold]")
@@ -1151,7 +1250,7 @@ def status(
 
     # Disk size
     try:
-        index_size = idx_path.stat().st_size
+        index_size = sum(f.stat().st_size for f in idx_path.iterdir() if f.is_file())
         if index_size >= 10 * 1024 * 1024:
             size_str = f"{index_size / (1024 * 1024):.1f} MB"
         elif index_size >= 1024 * 1024:
@@ -1183,37 +1282,29 @@ def status(
             pdfs = discover_pdfs(pdf_dir)
 
             if pdfs:
-                if not VectorStore.exists(idx_path / ".paperrag-index"):
-                    console.print(
-                        "[yellow]⚠ Index directory not found. Auto-discovery enabled.[/yellow]"
-                    )
-                    idx_path = idx_path / ".paperrag-index"
-                    if not VectorStore.exists(idx_path):
-                        console.print(
-                            "[yellow]ℹ No index found in either location.[/yellow]"
-                        )
-                        raise typer.Exit(0)
-
-                # Detect modified/deleted files
+                # Detect new, modified and deleted files
                 current_paths = {str(p) for p in pdfs}
-                stored_hashes = set(store.file_hashes.keys())
 
                 modified = []
-                deleted = []
+                unindexed = []
+                # A single-PDF input says nothing about the other indexed files
+                deleted = [] if pdf_dir.is_file() else [
+                    Path(fp).name for fp in store.file_hashes if fp not in current_paths
+                ]
 
                 for pdf_path in pdfs:
                     path_str = str(pdf_path)
                     stored_hash = store.get_file_hash(path_str)
 
                     if stored_hash is None:
-                        deleted.append(pdf_path.name)
+                        unindexed.append(pdf_path.name)
                     else:
                         # Check if hash has changed by comparing against disk
                         disk_hash = compute_file_hash(pdf_path)
                         if stored_hash != disk_hash:
                             modified.append(pdf_path.name)
 
-                if not modified and not deleted:
+                if not modified and not deleted and not unindexed:
                     console.print("[green]✓ Index is fully up-to-date[/green]")
                 else:
                     if modified:
@@ -1224,6 +1315,15 @@ def status(
                             console.print(f"    - {name}")
                         if len(modified) > 5:
                             console.print(f"    ... and {len(modified) - 5} more")
+
+                    if unindexed:
+                        console.print(
+                            f"[yellow]⚠ {len(unindexed)} file(s) are not indexed yet[/yellow]"
+                        )
+                        for name in unindexed[:5]:
+                            console.print(f"    - {name}")
+                        if len(unindexed) > 5:
+                            console.print(f"    ... and {len(unindexed) - 5} more")
 
                     if deleted:
                         console.print(
