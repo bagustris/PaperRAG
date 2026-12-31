@@ -462,3 +462,18 @@ def test_stream_followup_with_history_qwen_no_think():
     messages = call_kwargs.kwargs["messages"] if "messages" in call_kwargs.kwargs else call_kwargs[1]["messages"]
     # The user message should contain /no_think
     assert "/no_think" in messages[-1]["content"]
+
+
+def test_llama_server_that_exits_is_reported_at_once(tmp_path, monkeypatch):
+    import time
+
+    from paperrag import llm
+
+    server = tmp_path / "llama-server"
+    server.write_text("#!/bin/sh\nexit 3\n")
+    server.chmod(0o755)
+    monkeypatch.setattr(llm, "_find_llama_server_binary", lambda: str(server))
+    start = time.monotonic()
+    with pytest.raises(RuntimeError, match="exited with code 3"):
+        llm._get_or_start_llama_server("model.gguf", 512, 0)
+    assert time.monotonic() - start < 30
