@@ -150,18 +150,20 @@ def load_manifest(manifest_path: Path) -> dict[str, dict[str, str]]:
     manifest: dict[str, dict[str, str]] = {}
     
     try:
-        with open(manifest_path, 'r', encoding='utf-8') as f:
+        # utf-8-sig: spreadsheet programs start the file with a byte order mark
+        with open(manifest_path, 'r', encoding='utf-8-sig', newline='') as f:
             reader = csv.DictReader(f)
             for row in reader:
-                filename = row.get('filename', '').strip()
+                # Columns that a short row leaves out are None
+                filename = (row.get('filename') or '').strip()
                 if not filename:
                     continue
                 
                 manifest[filename] = {
-                    'title': row.get('title', 'Unknown').strip(),
-                    'authors': row.get('authors', 'Unknown').strip(),
-                    'abstract': row.get('abstract', '').strip(),
-                    'doi': row.get('doi', '').strip(),
+                    'title': (row.get('title') or 'Unknown').strip(),
+                    'authors': (row.get('authors') or 'Unknown').strip(),
+                    'abstract': (row.get('abstract') or '').strip(),
+                    'doi': (row.get('doi') or '').strip(),
                 }
         
         logger.info("Loaded manifest with %d entries from %s", len(manifest), manifest_path)
@@ -401,6 +403,8 @@ def discover_pdfs(input_dir: Path) -> list[Path]:
         else:
             logger.error("Not a PDF file: %s", input_dir)
             return []
-    pdfs = sorted(input_dir.rglob("*.pdf"))
+    pdfs = sorted(
+        p for p in input_dir.rglob("*") if p.suffix.lower() == ".pdf" and p.is_file()
+    )
     logger.info("Discovered %d PDF(s) in %s", len(pdfs), input_dir)
     return pdfs

@@ -455,3 +455,20 @@ def test_text_above_the_first_known_heading_is_kept(tmp_path):
 def test_no_front_matter_section_without_text(tmp_path):
     paper = _parse_markdown(tmp_path, "\n## Abstract\n\nShort.\n")
     assert [(s.name, s.text) for s in paper.sections] == [("Abstract", "Short.")]
+
+
+def test_discover_finds_uppercase_extensions(tmp_path):
+    (tmp_path / "SCAN.PDF").write_bytes(b"pdf")
+    (tmp_path / "folder.pdf").mkdir()
+    assert discover_pdfs(tmp_path) == [tmp_path / "SCAN.PDF"]
+
+
+def test_manifest_from_a_spreadsheet_with_a_short_row(tmp_path):
+    manifest = tmp_path / "papers.csv"
+    manifest.write_text(
+        "filename,title,authors,abstract,doi\na.pdf,First\nb.pdf,Second,Someone,,\n",
+        encoding="utf-8-sig",
+    )
+    loaded = load_manifest(manifest)
+    assert [entry["title"] for entry in loaded.values()] == ["First", "Second"]
+    assert loaded["a.pdf"]["authors"] == "Unknown"

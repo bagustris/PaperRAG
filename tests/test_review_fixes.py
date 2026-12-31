@@ -15,6 +15,7 @@ from paperrag.cli import app
 from paperrag.config import ChunkerConfig, ParserConfig, PaperRAGConfig, RetrieverConfig
 from paperrag.parallel import parallel_process_pdfs
 from paperrag.parser import compute_file_hash
+from paperrag.repl import _handle_index
 from paperrag.retriever import Retriever
 from paperrag.vectorstore import VectorStore
 
@@ -148,3 +149,23 @@ def test_status_tells_new_modified_and_deleted_files_apart(papers):
     assert "1 file(s) have been modified" in output
     assert "1 file(s) are not indexed yet" in output
     assert "1 file(s) have been deleted" in output
+
+
+@pytest.mark.parametrize("command", ["index", "repl"])
+def test_a_file_that_failed_to_reindex_is_not_up_to_date(papers, command):
+    index_dir = _build_index(papers, ["a.pdf", "b.pdf"])
+    original = (papers / "a.pdf").read_bytes()
+    (papers / "a.pdf").write_bytes(b"broken")
+    failed = [(papers / "a.pdf", None, None, "broken")]
+    with (
+        patch("paperrag.embedder.Embedder", return_value=MagicMock(dimension=2)),
+        patch("paperrag.parallel.parallel_process_pdfs", return_value=failed),
+    ):
+        if command == "index":
+            CliRunner().invoke(app, ["index", "-d", str(papers), "-w", "1"])
+        else:
+            _handle_index(PaperRAGConfig(input_dir=str(papers)))
+
+    (papers / "a.pdf").write_bytes(original)
+    output = CliRunner().invoke(app, ["status", "-i", str(index_dir)]).output
+    assert "1 file(s) are not indexed yet" in output

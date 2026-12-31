@@ -472,6 +472,7 @@ def index(
         if force or stored_hash is None or stored_hash != current_hash:
             if stored_hash is not None:
                 store.remove_by_file(str(pdf))
+                del store.file_hashes[str(pdf)]  # set again once it is indexed
             to_index.append(pdf)
 
     if not to_index and not stale:
