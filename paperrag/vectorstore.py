@@ -186,11 +186,10 @@ class VectorStore:
         if query_vec.ndim == 1:
             query_vec = query_vec.reshape(1, -1)
 
-        # If filtering by file_path, we fetch more results to increase the
-        # chance of finding top-k matches for that specific file.
-        fetch_k = min(self.index.ntotal, 100 if file_path else top_k)
-        if file_path and fetch_k < top_k * 5:
-            fetch_k = min(self.index.ntotal, top_k * 10)
+        # The filter runs after the search, so rank every vector when filtering:
+        # with a fixed cut-off, a paper whose chunks all rank below it returns
+        # nothing. IndexFlatIP scores every vector anyway.
+        fetch_k = self.index.ntotal if file_path else min(self.index.ntotal, top_k)
 
         scores, indices = self.index.search(query_vec, fetch_k)
         results: list[tuple[dict, float]] = []

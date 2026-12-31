@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from functools import partial
 from multiprocessing import Pool
+from multiprocessing import TimeoutError as PoolTimeoutError
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -86,16 +87,23 @@ def parallel_process_pdfs(
         )
         
         if timeout > 0:
-            # Use map_async with timeout for individual PDFs
+            # Submit everything first so the workers really run in parallel, then
+            # collect in order. When a result is waited for, all earlier PDFs have
+            # finished or timed out, so a queued PDF is not charged for its wait.
+            pending = [
+                (pdf_path, pool.apply_async(process_fn, (pdf_path,)))
+                for pdf_path in pdf_paths
+            ]
             results = []
-            for pdf_path in pdf_paths:
+            for pdf_path, async_result in pending:
                 try:
-                    async_result = pool.apply_async(process_fn, (pdf_path,))
-                    result = async_result.get(timeout=timeout)
-                    results.append(result)
+                    results.append(async_result.get(timeout=timeout))
+                except PoolTimeoutError:
+                    logger.error("Timeout after %ds processing %s", timeout, pdf_path.name)
+                    results.append((pdf_path, None, None, f"Timeout after {timeout}s"))
                 except Exception as e:
-                    logger.error("Timeout or error processing %s: %s", pdf_path.name, e)
-                    results.append((pdf_path, None, None, f"Timeout after {timeout}s: {str(e)}"))
+                    logger.error("Error processing %s: %s", pdf_path.name, e)
+                    results.append((pdf_path, None, None, str(e) or type(e).__name__))
             return results
         else:
             # No timeout, use regular map

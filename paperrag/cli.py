@@ -364,6 +364,17 @@ def index(
         cfg.embedder.model_name = embed_model
         console.print(f"[cyan]Embed model: {cfg.embedder.model_name}[/cyan]")
 
+    manifest_data = None
+    if manifest:
+        cfg.parser.manifest_file = manifest
+    if cfg.parser.manifest_file:
+        manifest_path = Path(cfg.parser.manifest_file).expanduser()
+        if not manifest_path.is_file():
+            console.print(f"[red]Error: manifest not found: {manifest_path}[/red]")
+            raise typer.Exit(1)
+        manifest_data = load_manifest(manifest_path)
+        console.print(f"Manifest: metadata for [green]{len(manifest_data)}[/green] PDF(s)")
+
     # Set OCR mode with validation
     ocr_lower = ocr.lower()
     if ocr_lower in ["auto", "always", "never"]:
@@ -513,7 +524,12 @@ def index(
 
         # Parallel parse + chunk phase for this batch
         parsed_results = parallel_process_pdfs(
-            batch, cfg.parser, cfg.chunker, n_workers, timeout=cfg.indexing.pdf_timeout
+            batch,
+            cfg.parser,
+            cfg.chunker,
+            n_workers,
+            timeout=cfg.indexing.pdf_timeout,
+            manifest=manifest_data,
         )
 
         # Sequential embed + add phase with comprehensive error handling
@@ -1138,6 +1154,14 @@ def status(
         console.print(f"[red]Error loading index: {e}[/red]")
         raise typer.Exit(1)
 
+    # The index knows which PDF directory it was built from
+    snapshot_path = idx_path / "config_snapshot.json"
+    if snapshot_path.exists():
+        try:
+            cfg.input_dir = PaperRAGConfig.load_snapshot(snapshot_path).input_dir
+        except Exception as e:
+            logger.warning("Could not load config snapshot: %s", e)
+
     # Create status table
     table = Table(title="✓ [bold]Index Status[/bold]")
     table.add_column("Metric", style="cyan", width=30)
@@ -1151,7 +1175,7 @@ def status(
 
     # Disk size
     try:
-        index_size = idx_path.stat().st_size
+        index_size = sum(f.stat().st_size for f in idx_path.iterdir() if f.is_file())
         if index_size >= 10 * 1024 * 1024:
             size_str = f"{index_size / (1024 * 1024):.1f} MB"
         elif index_size >= 1024 * 1024:
@@ -1183,37 +1207,29 @@ def status(
             pdfs = discover_pdfs(pdf_dir)
 
             if pdfs:
-                if not VectorStore.exists(idx_path / ".paperrag-index"):
-                    console.print(
-                        "[yellow]⚠ Index directory not found. Auto-discovery enabled.[/yellow]"
-                    )
-                    idx_path = idx_path / ".paperrag-index"
-                    if not VectorStore.exists(idx_path):
-                        console.print(
-                            "[yellow]ℹ No index found in either location.[/yellow]"
-                        )
-                        raise typer.Exit(0)
-
-                # Detect modified/deleted files
+                # Detect new, modified and deleted files
                 current_paths = {str(p) for p in pdfs}
-                stored_hashes = set(store.file_hashes.keys())
 
                 modified = []
-                deleted = []
+                unindexed = []
+                # A single-PDF input says nothing about the other indexed files
+                deleted = [] if pdf_dir.is_file() else [
+                    Path(fp).name for fp in store.file_hashes if fp not in current_paths
+                ]
 
                 for pdf_path in pdfs:
                     path_str = str(pdf_path)
                     stored_hash = store.get_file_hash(path_str)
 
                     if stored_hash is None:
-                        deleted.append(pdf_path.name)
+                        unindexed.append(pdf_path.name)
                     else:
                         # Check if hash has changed by comparing against disk
                         disk_hash = compute_file_hash(pdf_path)
                         if stored_hash != disk_hash:
                             modified.append(pdf_path.name)
 
-                if not modified and not deleted:
+                if not modified and not deleted and not unindexed:
                     console.print("[green]✓ Index is fully up-to-date[/green]")
                 else:
                     if modified:
@@ -1224,6 +1240,15 @@ def status(
                             console.print(f"    - {name}")
                         if len(modified) > 5:
                             console.print(f"    ... and {len(modified) - 5} more")
+
+                    if unindexed:
+                        console.print(
+                            f"[yellow]⚠ {len(unindexed)} file(s) are not indexed yet[/yellow]"
+                        )
+                        for name in unindexed[:5]:
+                            console.print(f"    - {name}")
+                        if len(unindexed) > 5:
+                            console.print(f"    ... and {len(unindexed) - 5} more")
 
                     if deleted:
                         console.print(

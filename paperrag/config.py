@@ -8,7 +8,7 @@ import tomllib
 from pathlib import Path
 from typing import Literal
 
-from pydantic import AliasChoices, BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
 
 _rc_logger = logging.getLogger(__name__)
 
@@ -126,6 +126,16 @@ class ChunkerConfig(BaseModel):
 
     chunk_size: int = Field(default=1000, ge=100)
     chunk_overlap: int = Field(default=200, ge=0)
+
+    @model_validator(mode="after")
+    def _overlap_below_size(self) -> "ChunkerConfig":
+        # The window moves by size - overlap: at 0 or less, chunking never ends
+        if self.chunk_overlap >= self.chunk_size:
+            raise ValueError(
+                f"chunk_overlap ({self.chunk_overlap}) must be smaller than "
+                f"chunk_size ({self.chunk_size})"
+            )
+        return self
 
 
 class EmbedderConfig(BaseModel):
