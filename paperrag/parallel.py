@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import logging
-from functools import partial
-from multiprocessing import Pool
-from multiprocessing import TimeoutError as PoolTimeoutError
+import time
+from multiprocessing import Pipe, Process
+from multiprocessing.connection import Connection, wait
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -47,6 +47,18 @@ def process_single_pdf(
         return (pdf_path, None, None, str(e))
 
 
+def _worker(
+    conn: Connection,
+    pdf_path: Path,
+    parser_config: ParserConfig,
+    chunker_config: ChunkerConfig,
+    manifest: dict[str, dict[str, str]] | None,
+) -> None:
+    """Process one PDF in a child process and send the result to the parent."""
+    conn.send(process_single_pdf(pdf_path, parser_config, chunker_config, manifest))
+    conn.close()
+
+
 def parallel_process_pdfs(
     pdf_paths: list[Path],
     parser_config: ParserConfig,
@@ -62,11 +74,13 @@ def parallel_process_pdfs(
         parser_config: Parser configuration
         chunker_config: Chunker configuration
         n_workers: Number of worker processes
-        timeout: Timeout in seconds per PDF (0 = no timeout)
+        timeout: Timeout in seconds per PDF, counted from the start of its worker
+            process (0 = no timeout). Not applied when n_workers is 1.
         manifest: Optional manifest dict for fast metadata lookup
 
     Returns:
-        List of tuples: (pdf_path, file_hash, chunks, error_message)
+        List of tuples: (pdf_path, file_hash, chunks, error_message),
+        in the order of pdf_paths
     """
     if n_workers == 1:
         # Single-threaded mode (for debugging or compatibility)
@@ -77,36 +91,57 @@ def parallel_process_pdfs(
         ]
 
     logger.info("Processing PDFs with %d workers (timeout=%ds)", n_workers, timeout)
-    # maxtasksperchild=1 ensures workers are killed after each task, releasing memory (crucial for heavy ML models)
-    with Pool(processes=n_workers, maxtasksperchild=1) as pool:
-        process_fn = partial(
-            process_single_pdf,
-            parser_config=parser_config,
-            chunker_config=chunker_config,
-            manifest=manifest
-        )
-        
-        if timeout > 0:
-            # Submit everything first so the workers really run in parallel, then
-            # collect in order. When a result is waited for, all earlier PDFs have
-            # finished or timed out, so a queued PDF is not charged for its wait.
-            pending = [
-                (pdf_path, pool.apply_async(process_fn, (pdf_path,)))
-                for pdf_path in pdf_paths
-            ]
-            results = []
-            for pdf_path, async_result in pending:
-                try:
-                    results.append(async_result.get(timeout=timeout))
-                except PoolTimeoutError:
-                    logger.error("Timeout after %ds processing %s", timeout, pdf_path.name)
-                    results.append((pdf_path, None, None, f"Timeout after {timeout}s"))
-                except Exception as e:
-                    logger.error("Error processing %s: %s", pdf_path.name, e)
-                    results.append((pdf_path, None, None, str(e) or type(e).__name__))
-            return results
-        else:
-            # No timeout, use regular map
-            results = pool.map(process_fn, pdf_paths)
-            return results
+    # One process per PDF: its memory is released afterwards (crucial for heavy ML
+    # models), and a hung PDF can be killed so that it does not keep its worker slot.
+    results: list = [None] * len(pdf_paths)
+    running: dict[Connection, tuple[int, Process, float | None]] = {}
+    next_pdf = 0
+    try:
+        while next_pdf < len(pdf_paths) or running:
+            while next_pdf < len(pdf_paths) and len(running) < n_workers:
+                receiver, sender = Pipe(duplex=False)
+                process = Process(
+                    target=_worker,
+                    args=(sender, pdf_paths[next_pdf], parser_config, chunker_config, manifest),
+                    daemon=True,
+                )
+                process.start()
+                sender.close()  # so that a dead worker shows up as end of file
+                deadline = time.monotonic() + timeout if timeout > 0 else None
+                running[receiver] = (next_pdf, process, deadline)
+                next_pdf += 1
 
+            deadlines = [d for _, _, d in running.values() if d is not None]
+            remaining = max(0.0, min(deadlines) - time.monotonic()) if deadlines else None
+            ready = wait(list(running), timeout=remaining)
+
+            now = time.monotonic()
+            for conn, (i, process, deadline) in list(running.items()):
+                pdf_path = pdf_paths[i]
+                if conn in ready:
+                    try:
+                        results[i] = conn.recv()
+                        process.join(10)  # the result is in: do not wait for a stuck exit
+                        process.kill()
+                        process.join()
+                    except (EOFError, OSError):
+                        process.join()
+                        error = f"Worker process died (exit code {process.exitcode})"
+                        logger.error("%s processing %s", error, pdf_path.name)
+                        results[i] = (pdf_path, None, None, error)
+                elif deadline is not None and now >= deadline:
+                    process.kill()
+                    process.join()
+                    logger.error("Timeout after %ds processing %s", timeout, pdf_path.name)
+                    results[i] = (pdf_path, None, None, f"Timeout after {timeout}s")
+                else:
+                    continue
+                conn.close()
+                del running[conn]
+    finally:
+        # Only non-empty when interrupted
+        for conn, (_, process, _) in running.items():
+            process.kill()
+            process.join()
+            conn.close()
+    return results

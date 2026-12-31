@@ -51,7 +51,7 @@ def _start_and_end(path, config=None, manifest=None):
 
 
 def test_pdfs_are_parsed_in_parallel_with_a_timeout(monkeypatch):
-    monkeypatch.setattr("paperrag.parallel.Pool", multiprocessing.get_context("fork").Pool)
+    monkeypatch.setattr("paperrag.parallel.Process", multiprocessing.get_context("fork").Process)
     monkeypatch.setattr("paperrag.parser.parse_pdf", _start_and_end)
 
     results = parallel_process_pdfs(

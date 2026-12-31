@@ -48,6 +48,17 @@ def _fake_chunk_paper(paper, config):
     ]
 
 
+def _fake_parse_pdf_timed(path, config=None, manifest=None):
+    """The file name says what happens: seconds to take, or "dies"."""
+    import os
+    import time
+    name = Path(path).stem
+    if name == "dies":
+        os._exit(9)
+    time.sleep(float(name.split("_")[1]))
+    return _fake_parse_pdf(path, config, manifest)
+
+
 def _fake_parse_pdf_slow_for_stuck(path, config=None, manifest=None):
     import time
     if "stuck" in Path(path).name:
@@ -144,13 +155,13 @@ class TestParallelProcessPdfsMultiWorker:
     imported cli.py.
 
     These tests force a 'fork' context explicitly for parallel_process_pdfs's
-    Pool, independent of the process-wide default, so the fakes are reliably
+    worker processes, independent of the process-wide default, so the fakes are reliably
     visible in the worker regardless of what else has run in this suite.
     """
 
     def test_multiple_workers_process_all_pdfs(self, monkeypatch):
         import multiprocessing
-        monkeypatch.setattr("paperrag.parallel.Pool", multiprocessing.get_context("fork").Pool)
+        monkeypatch.setattr("paperrag.parallel.Process", multiprocessing.get_context("fork").Process)
         monkeypatch.setattr("paperrag.parser.parse_pdf", _fake_parse_pdf)
         monkeypatch.setattr("paperrag.chunker.chunk_paper", _fake_chunk_paper)
 
@@ -167,7 +178,7 @@ class TestParallelProcessPdfsMultiWorker:
 
     def test_multiple_workers_isolate_per_pdf_failure(self, monkeypatch):
         import multiprocessing
-        monkeypatch.setattr("paperrag.parallel.Pool", multiprocessing.get_context("fork").Pool)
+        monkeypatch.setattr("paperrag.parallel.Process", multiprocessing.get_context("fork").Process)
         monkeypatch.setattr("paperrag.parser.parse_pdf", _fake_parse_pdf)
         monkeypatch.setattr("paperrag.chunker.chunk_paper", _fake_chunk_paper)
 
@@ -183,7 +194,7 @@ class TestParallelProcessPdfsMultiWorker:
 
     def test_timeout_records_failure_without_hanging(self, monkeypatch):
         import multiprocessing
-        monkeypatch.setattr("paperrag.parallel.Pool", multiprocessing.get_context("fork").Pool)
+        monkeypatch.setattr("paperrag.parallel.Process", multiprocessing.get_context("fork").Process)
         monkeypatch.setattr("paperrag.parser.parse_pdf", _fake_parse_pdf_slow_for_stuck)
         monkeypatch.setattr("paperrag.chunker.chunk_paper", _fake_chunk_paper)
 
@@ -195,3 +206,35 @@ class TestParallelProcessPdfsMultiWorker:
 
         assert by_path[Path("/fast.pdf")][3] is None
         assert "Timeout after 1s" in by_path[Path("/stuck.pdf")][3]
+
+    def _run_timed(self, monkeypatch, names, n_workers, timeout):
+        import multiprocessing
+        monkeypatch.setattr("paperrag.parallel.Process", multiprocessing.get_context("fork").Process)
+        monkeypatch.setattr("paperrag.parser.parse_pdf", _fake_parse_pdf_timed)
+        monkeypatch.setattr("paperrag.chunker.chunk_paper", _fake_chunk_paper)
+        results = parallel_process_pdfs(
+            [Path(f"/{n}.pdf") for n in names], ParserConfig(), ChunkerConfig(),
+            n_workers=n_workers, timeout=timeout,
+        )
+        assert [r[0].stem for r in results] == names
+        assert multiprocessing.active_children() == []
+        return [r[3] for r in results]
+
+    @pytest.mark.parametrize("names", [["a_0.8", "b_1.6"], ["b_1.6", "a_0.8"]])
+    def test_timeout_does_not_depend_on_input_order(self, monkeypatch, names):
+        errors = self._run_timed(monkeypatch, names, n_workers=2, timeout=1)
+        assert dict(zip(names, errors)) == {"a_0.8": None, "b_1.6": "Timeout after 1s"}
+
+    def test_time_in_the_queue_does_not_count(self, monkeypatch):
+        names = ["a_0.7", "b_0.7", "c_0.7", "d_0.7", "e_0.7"]
+        assert self._run_timed(monkeypatch, names, n_workers=2, timeout=1) == [None] * 5
+
+    def test_hung_pdfs_do_not_block_the_remaining_ones(self, monkeypatch):
+        names = ["a_60", "b_60", "c_0", "d_0"]
+        errors = self._run_timed(monkeypatch, names, n_workers=2, timeout=1)
+        assert errors == ["Timeout after 1s"] * 2 + [None] * 2
+
+    @pytest.mark.parametrize("timeout", [0, 30])
+    def test_dead_worker_is_reported_at_once(self, monkeypatch, timeout):
+        errors = self._run_timed(monkeypatch, ["dies", "a_0"], n_workers=2, timeout=timeout)
+        assert errors == ["Worker process died (exit code 9)", None]
