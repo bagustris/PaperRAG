@@ -347,12 +347,12 @@ def parse_pdf(path: Path, config: ParserConfig | None = None, manifest: dict[str
             heading_text = stripped.lstrip("#").strip()
             normalised = _normalise_heading(heading_text)
             if normalised:
-                if current_heading and current_lines:
+                text = "\n".join(current_lines).strip()
+                # Text above the first known heading is kept too: with unusual
+                # headings that can be the whole paper up to the references
+                if current_lines and (current_heading or text):
                     sections.append(
-                        ParsedSection(
-                            name=current_heading,
-                            text="\n".join(current_lines).strip(),
-                        )
+                        ParsedSection(name=current_heading or "Front Matter", text=text)
                     )
                 current_heading = normalised
                 current_lines = []

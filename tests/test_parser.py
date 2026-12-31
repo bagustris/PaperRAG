@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from paperrag.config import ParserConfig
 from paperrag.parser import (
     ParsedSection,
     ParsedPaper,
@@ -15,6 +16,7 @@ from paperrag.parser import (
     compute_file_hashes_parallel,
     _normalise_heading,
     load_manifest,
+    parse_pdf,
     _extract_title_from_doc,
     SECTION_NAMES,
 )
@@ -428,3 +430,28 @@ class TestDiscoverPdfs:
         txt_file = tmp_path / "notes.txt"
         txt_file.write_bytes(b"not a pdf")
         assert discover_pdfs(txt_file) == []
+
+
+def _parse_markdown(tmp_path, markdown):
+    """Run parse_pdf on a PDF that Docling converts to *markdown*."""
+    pdf = tmp_path / "paper.pdf"
+    pdf.write_bytes(b"pdf")
+    docling = MagicMock()
+    docling.return_value.convert.return_value.document.export_to_markdown.return_value = markdown
+    with patch("paperrag.parser._import_docling", return_value=(docling,) + (MagicMock(),) * 3):
+        return parse_pdf(pdf, ParserConfig(ocr_mode="never"))
+
+
+def test_text_above_the_first_known_heading_is_kept(tmp_path):
+    paper = _parse_markdown(
+        tmp_path,
+        "## A Title\n\nJane Doe\n\n## 1 Speech corpora\n\nWe recorded speech.\n\n"
+        "## References\n\n[1] Someone.",
+    )
+    assert [s.name for s in paper.sections] == ["Front Matter", "References"]
+    assert "We recorded speech." in paper.sections[0].text
+
+
+def test_no_front_matter_section_without_text(tmp_path):
+    paper = _parse_markdown(tmp_path, "\n## Abstract\n\nShort.\n")
+    assert [(s.name, s.text) for s in paper.sections] == [("Abstract", "Short.")]
