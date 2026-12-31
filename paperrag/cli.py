@@ -23,7 +23,15 @@ try:
 except RuntimeError:
     pass
 
-from paperrag.config import PaperRAGConfig, load_rc, apply_rc, PROMPT_PRESETS, PRESET_MAX_TOKENS
+from paperrag.config import (
+    PRESET_MAX_TOKENS,
+    PROMPT_PRESETS,
+    PaperRAGConfig,
+    apply_rc,
+    index_embed_model,
+    load_rc,
+    resolve_embed_model,
+)
 from paperrag import __version__
 
 EXAMPLES_EPILOG = (
@@ -362,6 +370,8 @@ def index(
         cfg.indexing.n_workers = workers
     if embed_model:
         cfg.embedder.model_name = embed_model
+    cfg.embedder.model_name = resolve_embed_model(cfg.embedder.model_name)
+    if embed_model:
         console.print(f"[cyan]Embed model: {cfg.embedder.model_name}[/cyan]")
 
     manifest_data = None
@@ -404,6 +414,20 @@ def index(
         console.print(f"Indexing single PDF: [green]{pdf_dir.name}[/green]")
     else:
         console.print(f"Found [green]{len(pdfs)}[/green] PDF(s) in {pdf_dir}")
+
+    # Vectors of different models cannot be mixed: a newly requested model means a
+    # full rebuild, otherwise the index keeps the model that it was built with
+    if VectorStore.exists(idx_dir) and not force:
+        index_model = index_embed_model(idx_dir)
+        if index_model and index_model != cfg.embedder.model_name:
+            if embed_model or "embed-model" in global_rc or "embed-model" in local_rc:
+                console.print(
+                    f"[yellow]Embedding model changed from {index_model} - rebuilding index.[/yellow]"
+                )
+                force = True
+            else:
+                cfg.embedder.model_name = index_model
+                console.print(f"[dim]Using the embedding model of the index: {index_model}[/dim]")
 
     _print_gpu_info()
     embedder = Embedder(cfg.embedder)

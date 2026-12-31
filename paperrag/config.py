@@ -102,6 +102,24 @@ def apply_rc(cfg: "PaperRAGConfig", overrides: dict) -> None:
             setattr(cfg, parts[0], casted)
 
 
+def resolve_embed_model(name: str) -> str:
+    """Make a local model folder absolute, so that it is found from any directory."""
+    path = Path(name).expanduser()
+    return str(path.resolve()) if path.is_dir() else name
+
+
+def index_embed_model(index_dir: Path) -> str | None:
+    """Return the embedding model the index was built with, or None if unknown."""
+    snapshot = index_dir / "config_snapshot.json"
+    if not snapshot.is_file():
+        return None
+    try:
+        return resolve_embed_model(PaperRAGConfig.load_snapshot(snapshot).embedder.model_name)
+    except Exception as exc:
+        _rc_logger.warning("Could not load config snapshot: %s", exc)
+        return None
+
+
 def _default_input_dir() -> str:
     return str(Path.home() / "Documents" / "Mendeley Desktop")
 

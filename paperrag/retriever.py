@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from paperrag.config import PaperRAGConfig
+from paperrag.config import PaperRAGConfig, index_embed_model
 from paperrag.embedder import Embedder, resolve_device
 from paperrag.vectorstore import VectorStore
 
@@ -55,6 +55,12 @@ class Retriever:
                     f"No index found at {index_dir}. Run `paperrag index` first."
                 )
             self.store = VectorStore.load(index_dir)
+
+        # Queries must be embedded with the model that the index was built with
+        index_model = index_embed_model(Path(self.store.index_dir))
+        if index_model and index_model != config.embedder.model_name:
+            logger.info("Using the embedding model of the index: %s", index_model)
+            config.embedder.model_name = index_model
 
         # Reuse an embedder only if all of its settings match, not just the model
         cfg = config.embedder

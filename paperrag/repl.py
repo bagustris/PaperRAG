@@ -18,7 +18,13 @@ from rich.console import Console
 from rich.table import Table
 
 from paperrag import __version__
-from paperrag.config import PaperRAGConfig, load_rc, PROMPT_PRESETS, PRESET_MAX_TOKENS
+from paperrag.config import (
+    PRESET_MAX_TOKENS,
+    PROMPT_PRESETS,
+    PaperRAGConfig,
+    index_embed_model,
+    load_rc,
+)
 
 console = Console()
 
@@ -812,6 +818,9 @@ def _handle_index(cfg: PaperRAGConfig) -> None:
 
     is_single_file = pdf_dir.is_file()
 
+    # Vectors of different models cannot be mixed: keep to the model of the index
+    if VectorStore.exists(idx_dir):
+        cfg.embedder.model_name = index_embed_model(idx_dir) or cfg.embedder.model_name
     embedder = Embedder(cfg.embedder)
 
     if VectorStore.exists(idx_dir):
